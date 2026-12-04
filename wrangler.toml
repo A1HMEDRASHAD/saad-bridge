@@ -1,0 +1,7 @@
+name = "saad-bridge"
+main = "_worker.js"
+compatibility_date = "2026-11-01"
+
+[[r2_buckets]]
+binding = "SAAD_BUCKET"
+bucket_name = "saad-vault"
