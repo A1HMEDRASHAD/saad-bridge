@@ -1,542 +1,525 @@
-/* ==========================================================================
-   جسر منصة «ص» السحابي (saad-bridge) — الإصدار الرسمي v3.0.0
-   - استئناف التحميل الجزئي (HTTP Range / 206 Partial Content) للكتب والبودكاست
-   - إرسال الإشعارات الفورية (FCM HTTP v1) عبر Web Crypto بدون مكتبات خارجية
-   - بوابة البودكاست العربي والعالمي (iTunes + RSS Parser) مع كاش طرفي سريع
-   - الروابط الذكية (/go/:type/:id) وملف التحقق من روابط أندرويد (assetlinks.json)
-   ========================================================================== */
+/**
+ * Saad Cloud Bridge v4.0 (Cloudflare Worker)
+ * - FCM HTTP v1 (RS256 JWT + Auto \n Fix + Dead Token Reporting)
+ * - R2 Streaming with HTTP Range Requests (206) & Full CORS (PDF.js / EPUB / Audio)
+ * - Secure CORS Proxy for External Books & Unified Logo Caching
+ * - Health Diagnostics Endpoint (/health)
+ */
 
-const DEFAULT_PROJECT_ID = "saad-app01";
-const DEFAULT_ADMIN_EMAIL = "rawialshamal@gmail.com";
-const DEFAULT_SHA256 = "0F:72:16:66:6A:E2:C1:FA:3D:06:7A:CA:55:AE:25:B7:0C:40:06:23:5F:35:B4:9C:04:19:B5:C1:AB:BA:86:8D";
-const ANDROID_PACKAGE = "com.saad.reader";
+const TOKEN_CACHE = { token: null, exp: 0 };
 
-let cachedFcmToken = { token: "", expiresAt: 0 };
-
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type, Range",
-  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Book-Format, X-Preview-Percent"
+const MIME_TYPES = {
+  pdf: "application/pdf",
+  epub: "application/epub+zip",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
+  wav: "audio/wav",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  json: "application/json",
+  txt: "text/plain; charset=utf-8",
+  apk: "application/vnd.android.package-archive"
 };
 
-function jsonResp(data, status = 200, extraHeaders = {}) {
+function getCorsHeaders(request) {
+  const origin = request.headers.get("Origin") || "*";
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, HEAD, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, Range, X-Saad-Client, X-Saad-Filename, X-Admin-Key",
+    "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length, Content-Type, ETag",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin"
+  };
+}
+
+function jsonResponse(data, request, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS, ...extraHeaders }
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...getCorsHeaders(request)
+    }
   });
 }
 
-function isSafeHttpUrl(raw) {
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== "https:" && u.protocol !== "http:") return false;
-    const h = u.hostname.toLowerCase();
-    if (
-      h === "localhost" ||
-      h === "127.0.0.1" ||
-      h === "0.0.0.0" ||
-      h.startsWith("10.") ||
-      h.startsWith("192.168.") ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
-      h.endsWith(".local")
-    ) {
-      return false;
+function getBucket(env) {
+  if (env.SAAD_BUCKET) return env.SAAD_BUCKET;
+  if (env.SAAD_R2) return env.SAAD_R2;
+  if (env.SAAD_STORAGE) return env.SAAD_STORAGE;
+  if (env.BUCKET) return env.BUCKET;
+  for (const val of Object.values(env || {})) {
+    if (val && typeof val.get === "function" && typeof val.put === "function" && typeof val.head === "function") {
+      return val;
     }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/* ==========================================================================
-   1. أدوات Firestore REST و التحقق من هوية المشرف
-   ========================================================================== */
-
-function parseFirestoreValue(val) {
-  if (!val || typeof val !== "object") return null;
-  if ("stringValue" in val) return val.stringValue;
-  if ("integerValue" in val) return Number(val.integerValue);
-  if ("doubleValue" in val) return Number(val.doubleValue);
-  if ("booleanValue" in val) return Boolean(val.booleanValue);
-  if ("arrayValue" in val) return (val.arrayValue.values || []).map(parseFirestoreValue);
-  if ("mapValue" in val) {
-    const out = {};
-    for (const [k, v] of Object.entries(val.mapValue.fields || {})) out[k] = parseFirestoreValue(v);
-    return out;
   }
   return null;
 }
 
-async function fetchFirestoreDoc(env, docPath) {
-  const pid = env.FIREBASE_PROJECT_ID || DEFAULT_PROJECT_ID;
-  const url = `https://firestore.googleapis.com/v1/projects/${pid}/databases/(default)/documents/${docPath}`;
-  const res = await fetch(url, { cf: { cacheTtl: 60 } }).catch(() => null);
-  if (!res || !res.ok) return null;
-  const json = await res.json().catch(() => null);
-  if (!json?.fields) return null;
-  const out = {};
-  for (const [k, v] of Object.entries(json.fields)) out[k] = parseFirestoreValue(v);
-  return out;
+function getProjectId(env) {
+  if (env.FCM_PROJECT_ID) return String(env.FCM_PROJECT_ID).trim();
+  const email = String(env.FCM_CLIENT_EMAIL || "").trim();
+  const match = email.match(/@([^.]+)\.iam\.gserviceaccount\.com$/);
+  return match ? match[1] : "saad-app01";
 }
 
-async function verifyAdminRequest(request, env) {
-  const authHeader = request.headers.get("Authorization") || "";
-  const idToken = authHeader.replace(/^Bearer\s+/i, "").trim();
-  if (!idToken) return { ok: false, error: "مطلوب رمز تحقق (Bearer Token)." };
-
-  const apiKey = env.FIREBASE_WEB_API_KEY || "AIzaSyDb6xRfUCCyU5fsV-_uKrZF6Xnxsaw7dSg";
-  const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ idToken })
-  });
-  if (!res.ok) return { ok: false, error: "انتهت صلاحية الجلسة أو رمز التحقق غير صالح." };
-
-  const data = await res.json();
-  const email = String(data?.users?.[0]?.email || "").trim().toLowerCase();
-  if (!email) return { ok: false, error: "لم يُعثر على البريد الإلكتروني في الرمز." };
-
-  const mainAdmin = String(env.SAAD_ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
-  if (email === mainAdmin) return { ok: true, email };
-
-  const accessDoc = await fetchFirestoreDoc(env, "settings/access");
-  const backups = Array.isArray(accessDoc?.backupAdmins)
-    ? accessDoc.backupAdmins.map((e) => String(e || "").trim().toLowerCase())
-    : [];
-  if (backups.includes(email)) return { ok: true, email };
-
-  return { ok: false, error: "هذا الإجراء متاح لحساب الإدارة فقط." };
-}
-
-/* ==========================================================================
-   2. محرك إشعارات Firebase Cloud Messaging (FCM HTTP v1) عبر Web Crypto
-   ========================================================================== */
-
-function base64UrlEncode(input) {
+function toBase64Url(input) {
   let bytes;
-  if (typeof input === "string") bytes = new TextEncoder().encode(input);
-  else bytes = new Uint8Array(input);
-  let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  if (typeof input === "string") {
+    bytes = new TextEncoder().encode(input);
+  } else if (input instanceof ArrayBuffer) {
+    bytes = new Uint8Array(input);
+  } else {
+    bytes = input;
+  }
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function pemToArrayBuffer(pem) {
-  const clean = String(pem || "")
-    .replace(/\\n/g, "\n")
-    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
-    .replace(/-----END PRIVATE KEY-----/g, "")
+function parsePrivateKeyPem(rawKey) {
+  let pem = String(rawKey || "").trim();
+  if ((pem.startsWith('"') && pem.endsWith('"')) || (pem.startsWith("'") && pem.endsWith("'"))) {
+    pem = pem.slice(1, -1);
+  }
+  pem = pem.replace(/\\n/g, "\n");
+  const base64 = pem
+    .replace(/-----BEGIN [A-Z0-9 ]+-----/g, "")
+    .replace(/-----END [A-Z0-9 ]+-----/g, "")
     .replace(/\s+/g, "");
-  const bin = atob(clean);
-  const buf = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
-  return buf.buffer;
+  if (!base64 || base64.length < 100) {
+    throw new Error("المفتاح الخاص FCM_PRIVATE_KEY فارغ أو غير مكتمل.");
+  }
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
 }
 
-async function getFcmAccessToken(env) {
-  const now = Date.now();
-  if (cachedFcmToken.token && cachedFcmToken.expiresAt > now + 60000) {
-    return cachedFcmToken.token;
-  }
-  if (!env.FCM_CLIENT_EMAIL || !env.FCM_PRIVATE_KEY) {
-    throw new Error("لم يتم إعداد متغيرات FCM_CLIENT_EMAIL و FCM_PRIVATE_KEY في Cloudflare بعد.");
+async function getGoogleAccessToken(env) {
+  const now = Math.floor(Date.now() / 1000);
+  if (TOKEN_CACHE.token && TOKEN_CACHE.exp > now + 120) {
+    return TOKEN_CACHE.token;
   }
 
-  const iat = Math.floor(now / 1000);
-  const exp = iat + 3600;
-  const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
-  const claim = base64UrlEncode(JSON.stringify({
-    iss: env.FCM_CLIENT_EMAIL,
-    scope: "https://www.googleapis.com/auth/firebase.messaging",
-    aud: "https://oauth2.googleapis.com/token",
-    iat,
-    exp
-  }));
+  const clientEmail = String(env.FCM_CLIENT_EMAIL || "").trim();
+  if (!clientEmail) throw new Error("المتغير FCM_CLIENT_EMAIL غير مضبوط في Cloudflare.");
 
-  const signingInput = `${header}.${claim}`;
-  const key = await crypto.subtle.importKey(
+  const keyBuffer = parsePrivateKeyPem(env.FCM_PRIVATE_KEY);
+  const cryptoKey = await crypto.subtle.importKey(
     "pkcs8",
-    pemToArrayBuffer(env.FCM_PRIVATE_KEY),
+    keyBuffer,
     { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
     false,
     ["sign"]
   );
-  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(signingInput));
-  const jwt = `${signingInput}.${base64UrlEncode(sig)}`;
 
-  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+  const header = { alg: "RS256", typ: "JWT" };
+  const claimSet = {
+    iss: clientEmail,
+    scope: "https://www.googleapis.com/auth/firebase.messaging",
+    aud: "https://oauth2.googleapis.com/token",
+    iat: now,
+    exp: now + 3600
+  };
+
+  const signingInput = `${toBase64Url(JSON.stringify(header))}.${toBase64Url(JSON.stringify(claimSet))}`;
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    cryptoKey,
+    new TextEncoder().encode(signingInput)
+  );
+  const jwt = `${signingInput}.${toBase64Url(signature)}`;
+
+  const res = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion: jwt
-    })
+    body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${encodeURIComponent(jwt)}`
   });
-  const tokenJson = await tokenRes.json();
-  if (!tokenRes.ok || !tokenJson.access_token) {
-    throw new Error(tokenJson.error_description || "تعذّر استخراج رمز الوصول لخدمة FCM.");
+
+  const data = await res.json();
+  if (!res.ok || !data.access_token) {
+    throw new Error(`فشل مصادقة Google: ${data.error_description || data.error || res.status}`);
   }
 
-  cachedFcmToken = {
-    token: tokenJson.access_token,
-    expiresAt: now + (Number(tokenJson.expires_in) || 3500) * 1000
-  };
-  return cachedFcmToken.token;
+  TOKEN_CACHE.token = data.access_token;
+  TOKEN_CACHE.exp = now + (Number(data.expires_in) || 3600);
+  return data.access_token;
 }
 
-async function handlePushSend(request, env) {
-  const authCheck = await verifyAdminRequest(request, env);
-  if (!authCheck.ok) return jsonResp({ ok: false, error: authCheck.error }, 403);
+function buildFcmMessage({ title, body, image, data, token, topic }) {
+  const cleanData = {};
+  if (data && typeof data === "object") {
+    for (const [k, v] of Object.entries(data)) {
+      if (v !== undefined && v !== null) cleanData[String(k)] = String(v);
+    }
+  }
+  if (title && !cleanData.title) cleanData.title = String(title);
+  if (body && !cleanData.body) cleanData.body = String(body);
 
-  const body = await request.json().catch(() => null);
-  if (!body?.title || !body?.body) {
-    return jsonResp({ ok: false, error: "العنوان ونص الإشعار مطلوبان." }, 400);
+  const message = {
+    notification: {
+      title: String(title || "تطبيق ص"),
+      body: String(body || "")
+    },
+    data: cleanData,
+    android: {
+      priority: "HIGH",
+      notification: {
+        sound: "default",
+        channel_id: "saad_general"
+      }
+    }
+  };
+
+  if (image && String(image).startsWith("http")) {
+    message.notification.image = String(image);
+    message.android.notification.image = String(image);
   }
 
-  const rawTopic = String(body.topic || "saad_all").trim().replace(/[^a-zA-Z0-9\-_.~%]/g, "_");
-  const topic = rawTopic || "saad_all";
-  const pid = env.FIREBASE_PROJECT_ID || DEFAULT_PROJECT_ID;
+  if (token) message.token = String(token);
+  else message.topic = String(topic || "saad_all");
 
+  return { message };
+}
+
+async function sendSingleFcm(endpoint, accessToken, payload) {
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(payload)
+  });
+  const text = await res.text();
+  let json = {};
+  try { json = JSON.parse(text); } catch { json = { raw: text }; }
+  return { ok: res.ok, status: res.status, json };
+}
+
+async function handleNotify(request, env) {
   try {
-    const accessToken = await getFcmAccessToken(env);
-    const payload = {
-      message: {
-        topic,
-        notification: {
-          title: String(body.title).slice(0, 120),
-          body: String(body.body).slice(0, 320)
-        },
-        android: {
-          priority: "high",
-          notification: {
-            channel_id: "saad_general_channel",
-            sound: "default",
-            click_action: "FCM_PLUGIN_ACTIVITY"
-          }
-        },
-        data: {
-          openType: String(body.openType || "app"),
-          openId: String(body.openId || ""),
-          title: String(body.title).slice(0, 120),
-          body: String(body.body).slice(0, 320)
-        }
-      }
-    };
-
-    const fcmRes = await fetch(`https://fcm.googleapis.com/v1/projects/${pid}/messages:send`, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${accessToken}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
-    });
-    const fcmJson = await fcmRes.json().catch(() => ({}));
-    if (!fcmRes.ok) {
-      return jsonResp({ ok: false, error: fcmJson?.error?.message || `فشل FCM (${fcmRes.status})` }, 502);
+    const body = await request.json();
+    const title = (body.title || "").trim();
+    const msgBody = (body.body || "").trim();
+    if (!title || !msgBody) {
+      return jsonResponse({ ok: false, error: "عنوان الإشعار ونصه مطلوبان." }, request, 400);
     }
 
-    return jsonResp({ ok: true, topic, messageId: fcmJson.name || "" });
+    const accessToken = await getGoogleAccessToken(env);
+    const projectId = getProjectId(env);
+    const endpoint = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
+
+    const tokens = Array.isArray(body.tokens)
+      ? [...new Set(body.tokens.map(t => String(t || "").trim()).filter(Boolean))]
+      : [];
+    const topic = body.topic !== undefined ? String(body.topic || "").trim() : "saad_all";
+
+    let sent = 0;
+    let failed = 0;
+    const invalidTokens = [];
+    const errors = [];
+    let topicResult = null;
+
+    // 1) إرسال للقناة العامة (Topic) إذا طُلبت
+    if (topic && body.sendTopic !== false) {
+      const r = await sendSingleFcm(
+        endpoint,
+        accessToken,
+        buildFcmMessage({ title, body: msgBody, image: body.image, data: body.data, topic })
+      );
+      topicResult = r.ok ? "ok" : (r.json?.error?.message || `HTTP ${r.status}`);
+      if (r.ok) sent++;
+      else {
+        failed++;
+        errors.push(`Topic(${topic}): ${topicResult}`);
+      }
+    }
+
+    // 2) إرسال مباشر لقائمة الأجهزة (Tokens) على دفعات متوازية
+    const chunkSize = 20;
+    for (let i = 0; i < tokens.length; i += chunkSize) {
+      const chunk = tokens.slice(i, i + chunkSize);
+      const results = await Promise.all(
+        chunk.map(async (token) => {
+          const r = await sendSingleFcm(
+            endpoint,
+            accessToken,
+            buildFcmMessage({ title, body: msgBody, image: body.image, data: body.data, token })
+          );
+          return { token, ...r };
+        })
+      );
+
+      for (const item of results) {
+        if (item.ok) {
+          sent++;
+        } else {
+          failed++;
+          const errCode = item.json?.error?.details?.[0]?.errorCode || item.json?.error?.status || "";
+          const errMsg = item.json?.error?.message || `HTTP ${item.status}`;
+          if (errCode === "UNREGISTERED" || errCode === "NOT_FOUND" || /not a valid FCM registration token/i.test(errMsg)) {
+            invalidTokens.push(item.token);
+          } else if (errors.length < 5) {
+            errors.push(errMsg);
+          }
+        }
+      }
+    }
+
+    return jsonResponse({
+      ok: sent > 0 || (tokens.length === 0 && topicResult === "ok"),
+      projectId,
+      sent,
+      failed,
+      topicResult,
+      invalidTokens,
+      errors
+    }, request, 200);
   } catch (err) {
-    return jsonResp({ ok: false, error: err.message, fcmNotConfigured: /FCM_CLIENT_EMAIL/.test(err.message) }, 500);
+    return jsonResponse({ ok: false, error: err.message || String(err) }, request, 500);
   }
 }
 
-/* ==========================================================================
-   3. بوابة البودكاست + البث واستئناف التحميل الجزئي (HTTP Range)
-   ========================================================================== */
-
-function decodeEntities(str) {
-  return String(str || "")
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+function detectMime(key, fallback = "application/octet-stream") {
+  const clean = String(key || "").split("?")[0].toLowerCase();
+  const ext = clean.includes(".") ? clean.split(".").pop() : "";
+  return MIME_TYPES[ext] || fallback;
 }
 
-function pickTag(xml, tag) {
-  const m = xml.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"));
-  return m ? decodeEntities(m[1]) : "";
+function isBlockedHost(hostname) {
+  const h = hostname.toLowerCase();
+  return (
+    h === "localhost" ||
+    h === "127.0.0.1" ||
+    h === "0.0.0.0" ||
+    h === "::1" ||
+    h.startsWith("10.") ||
+    h.startsWith("192.168.") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal")
+  );
 }
 
-function parseRssFeedText(xml) {
-  const channelPart = (xml.split(/<item[\s>]/i)[0] || xml);
-  const title = pickTag(channelPart, "title") || "بودكاست";
-  const description = pickTag(channelPart, "description") || pickTag(channelPart, "itunes:summary");
-  const imgMatch =
-    channelPart.match(/<itunes:image[^>]+href=["']([^"']+)["']/i) ||
-    channelPart.match(/<image>[\s\S]*?<url>([\s\S]*?)<\/url>/i);
-  const image = imgMatch ? decodeEntities(imgMatch[1]) : "";
+async function handleProxy(request) {
+  const urlObj = new URL(request.url);
+  const target = urlObj.searchParams.get("url");
+  if (!target) return jsonResponse({ ok: false, error: "المعامل url مطلوب" }, request, 400);
 
-  const itemBlocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
-  const episodes = [];
-
-  for (let i = 0; i < Math.min(itemBlocks.length, 60); i++) {
-    const blk = itemBlocks[i];
-    const encMatch = blk.match(/<enclosure[^>]+url=["']([^"']+)["']/i);
-    const audioUrl = encMatch ? encMatch[1].replace(/&amp;/g, "&") : "";
-    if (!audioUrl) continue;
-
-    const epTitle = pickTag(blk, "title") || `الحلقة ${i + 1}`;
-    const epDesc = (pickTag(blk, "description") || pickTag(blk, "itunes:summary")).slice(0, 600);
-    const pubDate = pickTag(blk, "pubDate");
-    const duration = pickTag(blk, "itunes:duration");
-    const epImgMatch = blk.match(/<itunes:image[^>]+href=["']([^"']+)["']/i);
-    const epImage = epImgMatch ? decodeEntities(epImgMatch[1]) : image;
-    const guid = pickTag(blk, "guid") || audioUrl;
-
-    let hash = 0;
-    for (let c = 0; c < guid.length; c++) hash = ((hash << 5) - hash + guid.charCodeAt(c)) | 0;
-    const id = `ep_${Math.abs(hash).toString(36)}_${i}`;
-
-    episodes.push({ id, title: epTitle, description: epDesc, audioUrl, pubDate, duration, image: epImage });
+  let targetUrl;
+  try {
+    targetUrl = new URL(target);
+  } catch {
+    return jsonResponse({ ok: false, error: "رابط غير صالح" }, request, 400);
   }
 
-  return { podcast: { title, description, image }, episodes };
-}
-
-async function handlePodcastItunes(url) {
-  const res = await fetch(url, {
-    headers: { "User-Agent": "SaadReaderBridge/3.0", "Accept": "application/json" },
-    cf: { cacheTtl: 1800 }
-  });
-  if (!res.ok) return jsonResp({ ok: false, error: `iTunes ${res.status}` }, 502);
-  const data = await res.json();
-  const seen = new Set();
-  const results = [];
-  for (const it of data?.results || []) {
-    if (!it?.feedUrl) continue;
-    const id = String(it.collectionId || it.trackId || it.feedUrl);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    results.push({
-      id,
-      title: it.collectionName || it.trackName || "بودكاست",
-      author: it.artistName || "",
-      artwork: it.artworkUrl600 || it.artworkUrl100 || "",
-      feedUrl: it.feedUrl,
-      genre: it.primaryGenreName || ""
-    });
-  }
-  return jsonResp({ ok: true, results }, 200, { "Cache-Control": "public, max-age=1800" });
-}
-
-async function handleStreamWithRange(request, targetUrl, extraHeaders = {}) {
-  if (!isSafeHttpUrl(targetUrl)) {
-    return jsonResp({ ok: false, error: "رابط المصدر غير صالح." }, 400);
+  if (targetUrl.protocol !== "https:" || isBlockedHost(targetUrl.hostname)) {
+    return jsonResponse({ ok: false, error: "رابط غير مسموح به" }, request, 403);
   }
 
-  const upstreamHeaders = new Headers({
-    "User-Agent": "Mozilla/5.0 (compatible; SaadReader/3.0)"
-  });
-  const reqRange = request.headers.get("Range");
-  if (reqRange) upstreamHeaders.set("Range", reqRange);
+  const upstreamHeaders = new Headers();
+  const range = request.headers.get("Range");
+  if (range) upstreamHeaders.set("Range", range);
+  upstreamHeaders.set("User-Agent", "SaadApp-Bridge/4.0");
 
-  const upstream = await fetch(targetUrl, {
+  const upstream = await fetch(targetUrl.toString(), {
     method: request.method === "HEAD" ? "HEAD" : "GET",
     headers: upstreamHeaders,
     redirect: "follow"
   });
 
-  if (!upstream.ok && upstream.status !== 206) {
-    return jsonResp({ ok: false, error: `تعذّر جلب الملف من المصدر (${upstream.status})` }, upstream.status);
-  }
-
-  const outHeaders = new Headers(CORS_HEADERS);
-  const copyList = ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"];
-  for (const h of copyList) {
+  const resHeaders = new Headers(getCorsHeaders(request));
+  const passHeaders = ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"];
+  for (const h of passHeaders) {
     const v = upstream.headers.get(h);
-    if (v) outHeaders.set(h, v);
+    if (v) resHeaders.set(h, v);
   }
-  if (!outHeaders.has("accept-ranges")) outHeaders.set("Accept-Ranges", "bytes");
-  for (const [k, v] of Object.entries(extraHeaders)) outHeaders.set(k, v);
+  if (!resHeaders.has("accept-ranges")) resHeaders.set("Accept-Ranges", "bytes");
+  resHeaders.set("Content-Disposition", "inline");
+  resHeaders.set("X-Robots-Tag", "noindex, nofollow");
+  resHeaders.set("Cache-Control", "public, max-age=3600");
 
   return new Response(request.method === "HEAD" ? null : upstream.body, {
     status: upstream.status,
-    headers: outHeaders
+    headers: resHeaders
   });
 }
 
-/* ==========================================================================
-   4. الروابط الذكية (/go/...) وملف assetlinks.json لأندرويد
-   ========================================================================== */
+async function handleR2Get(request, env, rawKey) {
+  const bucket = getBucket(env);
+  if (!bucket) return jsonResponse({ ok: false, error: "لم يتم العثور على ربط R2 Bucket." }, request, 500);
 
-async function handleAssetLinks(env) {
-  const settings = await fetchFirestoreDoc(env, "settings/app");
-  const sha256 = String(settings?.androidSha256 || DEFAULT_SHA256).trim();
-  const payload = [{
-    relation: ["delegate_permission/common.handle_all_urls"],
-    target: {
-      namespace: "android_app",
-      package_name: ANDROID_PACKAGE,
-      sha256_cert_fingerprints: [sha256]
+  const key = decodeURIComponent(rawKey).replace(/^\/+/, "");
+  if (!key) return jsonResponse({ ok: false, error: "اسم الملف مفقود" }, request, 400);
+
+  const cors = getCorsHeaders(request);
+
+  if (request.method === "HEAD") {
+    const head = await bucket.head(key);
+    if (!head) return jsonResponse({ ok: false, error: "الملف غير موجود" }, request, 404);
+    return new Response(null, {
+      status: 200,
+      headers: {
+        ...cors,
+        "Content-Type": head.httpMetadata?.contentType || detectMime(key),
+        "Content-Length": String(head.size),
+        "Accept-Ranges": "bytes",
+        "ETag": head.httpEtag,
+        "Content-Disposition": "inline",
+        "Cache-Control": "public, max-age=3600"
+      }
+    });
+  }
+
+  const hasRange = request.headers.has("Range");
+  const object = await bucket.get(key, hasRange ? { range: request.headers } : undefined);
+  if (!object) return jsonResponse({ ok: false, error: "الملف غير موجود في التخزين" }, request, 404);
+
+  const headers = new Headers(cors);
+  headers.set("Content-Type", object.httpMetadata?.contentType || detectMime(key));
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("ETag", object.httpEtag);
+  headers.set("Content-Disposition", "inline");
+  headers.set("X-Robots-Tag", "noindex, nofollow");
+  headers.set("Cache-Control", "public, max-age=3600");
+
+  if (hasRange && object.range && typeof object.range.offset === "number") {
+    const offset = object.range.offset;
+    const length = object.range.length ?? (object.size - offset);
+    const end = offset + length - 1;
+    headers.set("Content-Range", `bytes ${offset}-${end}/${object.size}`);
+    headers.set("Content-Length", String(length));
+    return new Response(object.body, { status: 206, headers });
+  }
+
+  headers.set("Content-Length", String(object.size));
+  return new Response(object.body, { status: 200, headers });
+}
+
+async function handleR2Upload(request, env, pathKey) {
+  const bucket = getBucket(env);
+  if (!bucket) return jsonResponse({ ok: false, error: "لم يتم العثور على ربط R2 Bucket." }, request, 500);
+
+  const url = new URL(request.url);
+  const contentType = request.headers.get("Content-Type") || "";
+  let fileBody;
+  let finalKey = pathKey ? decodeURIComponent(pathKey).replace(/^\/+/, "") : "";
+  let mime = "application/octet-stream";
+
+  if (contentType.includes("multipart/form-data")) {
+    const form = await request.formData();
+    const file = form.get("file");
+    if (!file || typeof file === "string") {
+      return jsonResponse({ ok: false, error: "لم يتم إرفاق ملف في الحقل file" }, request, 400);
     }
-  }];
-  return jsonResp(payload, 200, { "Cache-Control": "public, max-age=300" });
+    const folder = String(form.get("folder") || "uploads").replace(/^\/+|\/+$/g, "");
+    const customKey = String(form.get("key") || form.get("path") || "").replace(/^\/+/, "");
+    const safeName = (file.name || "file.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
+    finalKey = customKey || `${folder}/${Date.now()}_${safeName}`;
+    mime = file.type || detectMime(finalKey);
+    fileBody = file.stream();
+  } else {
+    const queryKey = url.searchParams.get("key") || request.headers.get("X-Saad-Filename") || `uploads/${Date.now()}.bin`;
+    finalKey = finalKey || decodeURIComponent(queryKey).replace(/^\/+/, "");
+    mime = contentType || detectMime(finalKey);
+    fileBody = request.body;
+  }
+
+  await bucket.put(finalKey, fileBody, {
+    httpMetadata: { contentType: mime }
+  });
+
+  const fileUrl = `${url.origin}/file/${finalKey.split("/").map(encodeURIComponent).join("/")}`;
+  return jsonResponse({ ok: true, success: true, key: finalKey, url: fileUrl }, request, 200);
 }
 
-async function handleSmartLinkPage(url, env) {
-  const parts = url.pathname.split("/").filter(Boolean);
-  const openType = decodeURIComponent(parts[1] || "app");
-  const openId = decodeURIComponent(parts.slice(2).join("/") || "");
-  const titleParam = url.searchParams.get("title") || "تطبيق ص للقراءة والبودكاست";
-  const imgParam = url.searchParams.get("img") || "";
+async function handleR2Delete(request, env, pathKey) {
+  const bucket = getBucket(env);
+  if (!bucket) return jsonResponse({ ok: false, error: "لم يتم العثور على ربط R2 Bucket." }, request, 500);
 
-  const settings = await fetchFirestoreDoc(env, "settings/app");
-  const dlUrl = String(settings?.appDownloadUrl || "").trim();
-  const appName = String(settings?.appName || "ص");
-  const deepUri = `saad://open?openType=${encodeURIComponent(openType)}&openId=${encodeURIComponent(openId)}`;
+  const url = new URL(request.url);
+  let key = pathKey || url.searchParams.get("key") || "";
+  if (!key) {
+    try {
+      const body = await request.json();
+      key = body.key || "";
+    } catch {}
+  }
+  key = decodeURIComponent(String(key)).replace(/^\/+/, "");
+  if (!key) return jsonResponse({ ok: false, error: "اسم الملف المراد حذفه مفقود" }, request, 400);
 
-  const esc = (s) => String(s || "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
-
-  const html = `<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>${esc(titleParam)} — ${esc(appName)}</title>
-  <meta property="og:title" content="${esc(titleParam)}">
-  <meta property="og:description" content="افتح المحتوى مباشرة داخل تطبيق ${esc(appName)} للأندرويد.">
-  ${imgParam ? `<meta property="og:image" content="${esc(imgParam)}">` : ""}
-  <style>
-    body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,-apple-system,sans-serif;background:#f5f2ed;color:#161b22;padding:20px}
-    .card{max-width:420px;width:100%;background:#fff;border-radius:24px;padding:28px 22px;text-align:center;box-shadow:0 16px 40px rgba(22,27,34,.1)}
-    .logo{width:64px;height:64px;border-radius:18px;background:#1e3a5f;color:#fff;display:grid;place-items:center;margin:0 auto 14px;font-size:2rem;font-weight:800}
-    h1{font-size:1.15rem;margin:0 0 8px}
-    p{font-size:.9rem;color:#525f70;line-height:1.7;margin:0 0 18px}
-    .btn{display:block;padding:13px 18px;border-radius:14px;text-decoration:none;font-weight:700;margin-top:10px}
-    .btn-primary{background:#1e3a5f;color:#fff}
-    .btn-soft{background:#eae4dc;color:#1e3a5f}
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="logo">${esc(appName.slice(0, 2))}</div>
-    <h1>${esc(titleParam)}</h1>
-    <p>جاري تحويلك تلقائياً إلى تطبيق «${esc(appName)}»...</p>
-    <a class="btn btn-primary" href="${esc(deepUri)}">فتح في تطبيق ${esc(appName)}</a>
-    ${dlUrl ? `<a class="btn btn-soft" href="${esc(dlUrl)}">تحميل أحدث إصدار للأندرويد (APK)</a>` : ""}
-  </div>
-  <script>setTimeout(function(){ window.location.href = ${JSON.stringify(deepUri)}; }, 250);</script>
-</body>
-</html>`;
-
-  return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+  await bucket.delete(key);
+  return jsonResponse({ ok: true, deleted: key }, request, 200);
 }
-
-/* ==========================================================================
-   5. الموجه الرئيسي للطلبات (Fetch Entrypoint)
-   ========================================================================== */
 
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      return new Response(null, { status: 204, headers: getCorsHeaders(request) });
     }
 
     const url = new URL(request.url);
     const path = url.pathname;
 
-    try {
-      if (path === "/.well-known/assetlinks.json") {
-        return handleAssetLinks(env);
-      }
-
-      if (path === "/go" || path.startsWith("/go/")) {
-        return handleSmartLinkPage(url, env);
-      }
-
-      if (path === "/push/send" && request.method === "POST") {
-        return handlePushSend(request, env);
-      }
-
-      if (path === "/podcast/top") {
-        const cat = (url.searchParams.get("category") || "arabic").toLowerCase();
-        const itunesUrl = cat === "global"
-          ? "https://itunes.apple.com/search?media=podcast&term=podcast&country=US&limit=32"
-          : "https://itunes.apple.com/search?media=podcast&term=%D8%A8%D9%88%D8%AF%D9%83%D8%A7%D8%B3%D8%AA&country=SA&limit=34";
-        return handlePodcastItunes(itunesUrl);
-      }
-
-      if (path === "/podcast/search") {
-        const q = (url.searchParams.get("q") || "").trim();
-        if (!q) return jsonResp({ ok: true, results: [] });
-        const limit = Math.min(40, Math.max(5, Number(url.searchParams.get("limit")) || 28));
-        return handlePodcastItunes(`https://itunes.apple.com/search?media=podcast&term=${encodeURIComponent(q)}&limit=${limit}`);
-      }
-
-      if (path === "/podcast/feed") {
-        const feedUrl = url.searchParams.get("url") || "";
-        if (!isSafeHttpUrl(feedUrl)) return jsonResp({ ok: false, error: "رابط RSS غير صالح." }, 400);
-        const res = await fetch(feedUrl, {
-          headers: { "User-Agent": "SaadReaderBridge/3.0", "Accept": "application/rss+xml, application/xml, text/xml, */*" },
-          cf: { cacheTtl: 600 }
-        });
-        if (!res.ok) return jsonResp({ ok: false, error: `تعذّر جلب الخلاصة (${res.status})` }, 502);
-        const xml = await res.text();
-        return jsonResp({ ok: true, ...parseRssFeedText(xml) }, 200, { "Cache-Control": "public, max-age=600" });
-      }
-
-      if (path === "/podcast/audio") {
-        const audioUrl = url.searchParams.get("url") || "";
-        return handleStreamWithRange(request, audioUrl);
-      }
-
-      if (path === "/read") {
-        const bookId = (url.searchParams.get("bookId") || "").trim();
-        if (!bookId) return jsonResp({ ok: false, error: "معرّف الكتاب مطلوب." }, 400);
-
-        if (env.R2_BUCKET) {
-          const rangeHeader = request.headers.get("Range");
-          let r2Opts = {};
-          if (rangeHeader) {
-            const m = rangeHeader.match(/bytes=(\d+)-(\d*)/);
-            if (m) {
-              const start = Number(m[1]);
-              const end = m[2] ? Number(m[2]) : undefined;
-              r2Opts = { range: end !== undefined ? { offset: start, length: end - start + 1 } : { offset: start } };
-            }
-          }
-          const obj = await env.R2_BUCKET.get(bookId, r2Opts);
-          if (obj) {
-            const headers = new Headers(CORS_HEADERS);
-            obj.writeHttpMetadata(headers);
-            headers.set("Accept-Ranges", "bytes");
-            headers.set("X-Book-Format", bookId.toLowerCase().endsWith(".epub") ? "epub" : "pdf");
-            if (r2Opts.range && obj.range) {
-              const offset = obj.range.offset || 0;
-              const length = obj.range.length || obj.size - offset;
-              headers.set("Content-Range", `bytes ${offset}-${offset + length - 1}/${obj.size}`);
-              headers.set("Content-Length", String(length));
-              return new Response(obj.body, { status: 206, headers });
-            }
-            headers.set("Content-Length", String(obj.size));
-            return new Response(obj.body, { status: 200, headers });
-          }
-        }
-
-        const bookDoc = await fetchFirestoreDoc(env, `books/${encodeURIComponent(bookId)}`);
-        const fileUrl = String(bookDoc?.fileUrl || "").trim();
-        if (!fileUrl) return jsonResp({ ok: false, error: "لم يُعثر على ملف الكتاب." }, 404);
-
-        const isPreview = url.searchParams.get("preview") === "1";
-        const fmt = String(bookDoc?.format || (fileUrl.toLowerCase().includes(".epub") ? "epub" : "pdf"));
-        return handleStreamWithRange(request, fileUrl, {
-          "X-Book-Format": fmt,
-          ...(isPreview ? { "X-Preview-Percent": String(bookDoc?.previewPercent || 10) } : {})
-        });
-      }
-
-      return jsonResp({ ok: true, service: "saad-bridge", version: "3.0.0" });
-    } catch (err) {
-      return jsonResp({ ok: false, error: err.message || "خطأ داخلي في الجسر." }, 500);
+    // 1) فحص صحة الجسر والإشعارات والتخزين
+    if (path === "/" || path === "/health") {
+      let privateKeyValidFormat = false;
+      try {
+        parsePrivateKeyPem(env.FCM_PRIVATE_KEY);
+        privateKeyValidFormat = true;
+      } catch {}
+      return jsonResponse({
+        ok: true,
+        service: "saad-bridge",
+        version: "4.0.0",
+        projectId: getProjectId(env),
+        hasEmail: Boolean(env.FCM_CLIENT_EMAIL),
+        hasPrivateKey: Boolean(env.FCM_PRIVATE_KEY),
+        privateKeyValidFormat,
+        hasR2Bucket: Boolean(getBucket(env)),
+        timestamp: new Date().toISOString()
+      }, request);
     }
+
+    // 2) إرسال الإشعارات (FCM v1)
+    if (request.method === "POST" && (path === "/notify" || path === "/send-notification" || path === "/fcm")) {
+      return handleNotify(request, env);
+    }
+
+    // 3) وكيل آمن لفتح الكتب والشعار بدون CORS
+    if ((request.method === "GET" || request.method === "HEAD") && path === "/proxy") {
+      return handleProxy(request);
+    }
+
+    // 4) الرفع إلى R2
+    if ((request.method === "POST" && (path === "/upload" || path === "/r2/upload")) || request.method === "PUT") {
+      const key = path.startsWith("/upload/") ? path.slice(8) : (path === "/upload" || path === "/r2/upload" ? "" : path.slice(1));
+      return handleR2Upload(request, env, key);
+    }
+
+    // 5) الحذف من R2
+    if (request.method === "DELETE" || (request.method === "POST" && path === "/delete")) {
+      const key = path.startsWith("/file/") ? path.slice(6) : (path === "/delete" ? "" : path.slice(1));
+      return handleR2Delete(request, env, key);
+    }
+
+    // 6) قراءة وبث الملفات من R2 (يدعم /file/... و /read/... والمفتاح المباشر)
+    if (request.method === "GET" || request.method === "HEAD") {
+      const queryKey = url.searchParams.get("key") || url.searchParams.get("file");
+      if (queryKey) return handleR2Get(request, env, queryKey);
+      let key = path.slice(1);
+      if (key.startsWith("file/")) key = key.slice(5);
+      else if (key.startsWith("read/")) key = key.slice(5);
+      return handleR2Get(request, env, key);
+    }
+
+    return jsonResponse({ ok: false, error: "المسار غير موجود" }, request, 404);
   }
 };
